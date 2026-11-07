@@ -17,6 +17,13 @@ from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+try:
+    import truststore
+    truststore.inject_into_ssl()
+    SYSTEM_CERT_STORE = True
+except ImportError:
+    SYSTEM_CERT_STORE = False
+
 ROOT = Path(__file__).resolve().parents[1]
 RAW = ROOT / "data" / "raw"
 OUT = ROOT / "data" / "processed"
@@ -49,15 +56,16 @@ def get_url(url, headers=None, timeout=60):
     request_headers = {"User-Agent": "Course data project", "Accept-Encoding": "gzip"}
     request_headers.update(headers or {})
     context = ssl.create_default_context()
-    try:
-        import certifi
-        context = ssl.create_default_context(cafile=certifi.where())
-    except ImportError:
-        pass
+    if not SYSTEM_CERT_STORE:
+        try:
+            import certifi
+            context = ssl.create_default_context(cafile=certifi.where())
+        except ImportError:
+            pass
     request = urllib.request.Request(url, headers=request_headers)
     with urllib.request.urlopen(request, timeout=timeout, context=context) as response:
         data = response.read()
-        if response.headers.get("Content-Encoding", "").lower() == "gzip":
+        while data.startswith(b"\x1f\x8b"):
             data = gzip.decompress(data)
     return data
 
@@ -163,21 +171,66 @@ def load_bank():
             "flow_direction": "credit" if credit is not None else "debit" if debit is not None else "missing",
         })
     result.sort(key=lambda row: (row["date"], row["transaction_number"]))
-    audit = {"rows_after": len(result), "invalid_dates_removed": invalid_dates,
+    audit = {"rows_after": len(result), "rows_without_valid_date_removed": invalid_dates,
              "duplicate_ids_removed": duplicates, "input_file": str(BANK_FILE.relative_to(ROOT))}
     return result, audit
 
 
 def download_binance(start, end, refresh=False):
+    """Загружает дневные свечи, проверяя кэш и пробуя публичные адреса Binance."""
+    hosts = ("https://data-api.binance.vision", "https://api.binance.com",
+             "https://api-gcp.binance.com")
+    day_ms = 86_400_000
     start_ms = int(datetime.combine(start, datetime.min.time(), tzinfo=timezone.utc).timestamp() * 1000)
     end_ms = int(datetime.combine(end + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc).timestamp() * 1000) - 1
+    failures = []
     for symbol in SYMBOLS:
         path = BINANCE_DIR / f"{symbol.lower()}_1d.json"
         if path.exists() and not refresh:
-            continue
-        query = urllib.parse.urlencode({"symbol": symbol, "interval": "1d", "startTime": start_ms, "endTime": end_ms, "limit": 1000})
-        payload = json.loads(get_url("https://api.binance.com/api/v3/klines?" + query))
-        save_json(path, {"symbol": symbol, "rows": payload})
+            try:
+                cached = json.loads(path.read_text(encoding="utf-8")).get("rows", [])
+                cached_days = {datetime.fromtimestamp(int(row[0]) / 1000, timezone.utc).date() for row in cached}
+                if len(cached_days) == (end - start).days + 1 and start in cached_days and end in cached_days:
+                    print(f"Binance {symbol}: использован кэш, {len(cached)} свечей")
+                    continue
+            except (OSError, ValueError, TypeError, KeyError, IndexError):
+                pass
+        rows, cursor = [], start_ms
+        try:
+            while cursor <= end_ms:
+                query = urllib.parse.urlencode({"symbol": symbol, "interval": "1d", "startTime": cursor,
+                                                "endTime": end_ms, "limit": 1000})
+                errors = []
+                for host in hosts:
+                    try:
+                        raw = get_url(host + "/api/v3/klines?" + query,
+                                      headers={"Accept-Encoding": "identity"}, timeout=12)
+                        page = json.loads(raw)
+                        if not isinstance(page, list):
+                            raise ValueError(f"API вернул ошибку: {page}")
+                        rows.extend(page)
+                        break
+                    except Exception as error:
+                        errors.append(f"{host}: {error}")
+                else:
+                    raise RuntimeError("; ".join(errors))
+                if not page or len(page) < 1000:
+                    break
+                next_cursor = int(page[-1][0]) + day_ms
+                if next_cursor <= cursor:
+                    raise ValueError("API не продвинул временной диапазон")
+                cursor = next_cursor
+            days = {datetime.fromtimestamp(int(row[0]) / 1000, timezone.utc).date() for row in rows}
+            expected = (end - start).days + 1
+            if len(days) != expected or start not in days or end not in days:
+                raise ValueError(f"получено {len(days)} из {expected} дневных свечей за выбранный период")
+            save_json(path, {"symbol": symbol, "rows": rows})
+            print(f"Binance {symbol}: загружено {len(rows)} свечей")
+        except Exception as error:
+            failures.append(f"{symbol}: {error}")
+            print(f"Binance {symbol}: загрузка не удалась: {error}")
+    if failures and len(failures) == len(SYMBOLS):
+        raise RuntimeError("Не удалось загрузить пары Binance. Проверьте сеть и сертификаты.")
 
 
 def download_news(refresh=False):
@@ -218,9 +271,18 @@ def download_sec(refresh=False):
 def load_binance():
     rows = []
     for path in BINANCE_DIR.glob("*.json"):
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        symbol = payload.get("symbol", path.stem.split("_")[0].upper())
-        for candle in payload.get("rows", []):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            symbol = payload.get("symbol", path.stem.split("_")[0].upper())
+            candles = payload.get("rows", [])
+            if not isinstance(candles, list):
+                raise ValueError("ожидался список свечей")
+        except (OSError, ValueError, TypeError) as error:
+            print(f"Binance: повреждённый кэш {path.name} пропущен: {error}")
+            continue
+        for candle in candles:
+            if not isinstance(candle, list) or len(candle) < 9:
+                continue
             rows.append({"date": datetime.fromtimestamp(int(candle[0]) / 1000, timezone.utc).date().isoformat(),
                          "symbol": symbol, "exchange": "Binance", "market_type": "Spot",
                          "base_asset": symbol[:-4], "quote_asset": symbol[-4:], "interval": "1d",
@@ -375,33 +437,55 @@ def profile(name, rows, categorical, numeric, date_field="date"):
 
 
 FIELD_MEANINGS = {
+    "transaction_number": ("Номер банковской операции", "Идентификатор записи", "номинальная (ID)"),
+    "article_id": ("Ссылка или идентификатор статьи", "Идентификатор документа", "номинальная (ID)"),
+    "accession": ("Номер подачи SEC", "Идентификатор отчёта", "номинальная (ID)"),
+    "cik": ("Код эмитента SEC", "Идентификатор эмитента", "номинальная (ID)"),
     "date": ("Дата наблюдения", "Временное сопоставление", "интервальная"),
-    "transaction_type": ("Тип банковской операции", "Категория поведения", "номинальная"),
-    "category": ("Категория операции", "Сегментация операций", "номинальная"),
+    "filed_date": ("Дата подачи отчёта", "Дата доступности сведений", "интервальная"),
+    "report_date": ("Дата отчётности", "Временной контекст факта", "интервальная"),
+    "period_start": ("Начало периода факта", "Временной контекст факта", "интервальная"),
+    "period_end": ("Конец периода или дата факта", "Временной контекст факта", "интервальная"),
+    "transaction_type": ("Тип банковской операции", "Категория поведения", "категориальная"),
+    "category": ("Категория операции", "Сегментация операций", "категориальная"),
+    "city": ("Город операции", "Географическая сегментация", "категориальная"),
+    "country": ("Страна операции", "Географическая сегментация", "категориальная"),
+    "description": ("Описание банковской операции", "Текстовое основание классификации", "контентная"),
+    "text": ("Текст заголовка, описания и статьи", "Корпус для TF-IDF", "контентная"),
+    "flow_direction": ("Направление движения средств", "Разделение списаний и зачислений", "дихотомическая; производная"),
+    "sentiment_label": ("Преобладающая метка тональности", "Упорядоченная оценка текста", "порядковая; производная"),
     "debit_amount": ("Сумма списания", "Размер расхода", "отношений"),
     "credit_amount": ("Сумма зачисления", "Размер поступления", "отношений"),
     "balance": ("Остаток после операции", "Состояние счёта", "отношений"),
     "amount_signed": ("Зачисление плюс, списание минус", "Направленная сумма", "отношений; производная"),
     "amount_abs": ("Модуль суммы", "Размер операции без направления", "отношений; производная"),
-    "flow_direction": ("Направление движения средств", "Разделение списаний и зачислений", "номинальная; производная"),
-    "symbol": ("Торговая пара", "Рыночный фактор", "номинальная"),
     "open": ("Цена открытия свечи", "Уровень рынка", "отношений"),
     "high": ("Максимум свечи", "Размах рынка", "отношений"),
     "low": ("Минимум свечи", "Размах рынка", "отношений"),
     "close": ("Цена закрытия свечи", "Уровень рынка", "отношений"),
-    "volume": ("Объём торгов", "Интенсивность рынка", "отношений"),
-    "trade_count": ("Число сделок", "Интенсивность рынка", "счётная"),
-    "concept": ("Понятие финансового отчёта XBRL", "Контекст факта", "номинальная"),
-    "unit": ("Единица факта XBRL", "Проверка сопоставимости", "номинальная"),
+    "volume": ("Объём базового актива", "Интенсивность рынка", "отношений"),
+    "quote_volume": ("Объём в котируемом активе", "Интенсивность рынка", "отношений"),
+    "trade_count": ("Количество сделок в свече", "Число торговых событий", "абсолютная"),
+    "symbol": ("Торговая пара", "Рыночный фактор", "категориальная"),
+    "exchange": ("Биржа", "Источник рыночных данных", "категориальная"),
+    "market_type": ("Тип рынка", "Сегментация рыночного ряда", "категориальная"),
+    "base_asset": ("Базовый актив", "Сегментация рыночного ряда", "категориальная"),
+    "quote_asset": ("Котируемый актив", "Сегментация рыночного ряда", "категориальная"),
+    "concept": ("Понятие финансового факта XBRL", "Контекст отчётности", "категориальная"),
+    "unit": ("Единица измерения факта XBRL", "Проверка сопоставимости", "категориальная"),
+    "issuer": ("Эмитент", "Контекст отчётности", "категориальная"),
+    "form": ("Форма SEC 10-K или 10-Q", "Вид отчётности", "категориальная"),
     "value": ("Числовое значение факта XBRL", "Финансовый фактор", "отношений"),
-    "language": ("Язык статьи", "Сегментация текста", "номинальная"),
-    "source_domain": ("Домен издателя", "Происхождение новости", "номинальная"),
+    "source_domain": ("Домен издателя", "Происхождение новости", "категориальная"),
+    "language": ("Язык статьи", "Сегментация корпуса", "категориальная"),
+    "mentioned_companies": ("Упомянутые компании", "Связь статьи с эмитентами", "категориальная"),
+    "industries": ("Отрасли из разметки источника", "Сегментация корпуса", "категориальная"),
+    "topic_annotation": ("Тема по ключевым словам", "Предварительная разметка", "категориальная; производная"),
     "sentiment_positive": ("Оценка положительной тональности", "Текстовый фактор", "отношений"),
     "sentiment_negative": ("Оценка отрицательной тональности", "Текстовый фактор", "отношений"),
     "sentiment_neutral": ("Оценка нейтральной тональности", "Текстовый фактор", "отношений"),
-    "topic_annotation": ("Тематическая метка по ключевым словам", "Предварительная разметка текста", "номинальная; производная"),
-    "word_count": ("Число слов статьи", "Длина документа", "счётная; производная"),
-    "text": ("Текст заголовка, описания и статьи", "Корпус для TF-IDF", "текстовая"),
+    "word_count": ("Количество слов статьи", "Длина документа", "абсолютная; производная"),
+    "character_count": ("Количество символов статьи", "Длина документа", "абсолютная; производная"),
 }
 
 
@@ -446,7 +530,11 @@ def aggregate_crypto(rows):
         prefix = "crypto_" + symbol.lower()
         for item in aggregate(selected, "date", [("close_mean", "close", statistics.fmean),
                                                    ("volume_sum", "volume", sum)], prefix):
-            result.setdefault(item["month"], {"month": item["month"]}).update(item)
+            result.setdefault(item["month"], {"month": item["month"]}).update({
+                prefix + "_count": item[prefix + "_count"],
+                prefix + "_close_mean": item["close_mean"],
+                prefix + "_volume_sum": item["volume_sum"],
+            })
     return list(result.values())
 
 
@@ -484,25 +572,35 @@ def vectorize_news(rows):
 
 
 def main():
+    run_started = time.perf_counter()
+    timings = {}
+
+    def timed(label, action, *args, **kwargs):
+        started = time.perf_counter()
+        try:
+            return action(*args, **kwargs)
+        finally:
+            timings[label] = round(time.perf_counter() - started, 3)
+
     parser = argparse.ArgumentParser(description="Подготовка данных по пункту 2.3")
     parser.add_argument("--download", action="store_true", help="загрузить внешние источники")
     parser.add_argument("--refresh", action="store_true", help="обновить загруженные источники")
     parser.add_argument("--rebuild", action="store_true", help="пересчитать обработанные таблицы и TF-IDF")
     args = parser.parse_args()
-    bank, bank_audit = load_bank()
+    bank, bank_audit = timed("Банковский XLSX: чтение и очистка", load_bank)
     start = max(date.fromisoformat(bank[0]["date"]), date(2021, 1, 1))
     end = min(date.fromisoformat(bank[-1]["date"]), date(2022, 12, 31))
     if args.download or args.refresh:
         for name, action in (("Binance", lambda: download_binance(start, end, args.refresh)),
                              ("Новости", lambda: download_news(args.refresh)), ("SEC", lambda: download_sec(args.refresh))):
             try:
-                action()
+                timed(name + ": загрузка источника", action)
             except Exception as error:
                 print(f"{name}: загрузка не удалась: {error}")
 
-    crypto = load_binance()
-    news = load_news(rebuild=args.rebuild)
-    sec = load_sec_facts()
+    crypto = timed("Binance: чтение кэша", load_binance)
+    news = timed("Новости: чтение и аннотирование", load_news, rebuild=args.rebuild)
+    sec = timed("SEC XML: чтение и разбор", load_sec_facts)
     sec_reports = sec_report_metrics(sec)
     sources = {"bank_transactions": bank, "binance_spot": crypto, "financial_news": news, "sec_xbrl": sec}
     configs = {
@@ -511,6 +609,7 @@ def main():
         "financial_news": (["source_domain", "language", "mentioned_companies", "industries", "topic_annotation", "sentiment_label"], ["sentiment_negative", "sentiment_neutral", "sentiment_positive", "word_count", "character_count"]),
         "sec_xbrl": (["issuer", "cik", "concept", "unit"], ["value"]),
     }
+    profile_started = time.perf_counter()
     profiles, missing, stats, categories = [], [], [], []
     for name, rows in sources.items():
         cats, nums = configs[name]
@@ -534,6 +633,8 @@ def main():
     save_csv(OUT / "missingness_and_schema.csv", missing)
     save_csv(OUT / "numeric_descriptives.csv", stats)
     save_csv(OUT / "categorical_levels.csv", categories)
+    timings["Профили источников и схема полей"] = round(time.perf_counter() - profile_started, 3)
+    merge_started = time.perf_counter()
     bank_months = aggregate(bank, "date", [("amount_abs_sum", "amount_abs", sum),
                                              ("amount_abs_mean", "amount_abs", statistics.fmean)], "bank")
     save_csv(OUT / "bank_monthly.csv", bank_months)
@@ -555,11 +656,13 @@ def main():
         for field in ("Assets", "Liabilities", "NetIncomeLoss"):
             row["sec_" + field.lower()] = latest.get(field, "")
     save_csv(OUT / "integrated_monthly.csv", integrated)
+    timings["Помесячная агрегация и слияние"] = round(time.perf_counter() - merge_started, 3)
     summary_path = OUT / "text_vectorization_summary.json"
     sparse_path = OUT / "news_tfidf_sparse.csv.gz"
     vocabulary_path = OUT / "news_tfidf_vocabulary.csv"
     news_sources = list(NEWS_DIR.glob("*.json.xz"))
     english_count = sum(row.get("language", "").lower() == "en" for row in news)
+    vectorize_started = time.perf_counter()
     if (news and not args.rebuild and is_current(sparse_path, news_sources)
             and is_current(vocabulary_path, news_sources) and is_current(summary_path, news_sources)):
         tfidf = json.loads(summary_path.read_text(encoding="utf-8"))
@@ -569,6 +672,7 @@ def main():
     else:
         tfidf = vectorize_news(news) if news else {"status": "not run", "reason": "новости не загружены"}
         save_json(summary_path, tfidf)
+    timings["Векторизация TF-IDF (или проверка кэша)"] = round(time.perf_counter() - vectorize_started, 3)
     save_json(OUT / "cleaning_audit.json", [bank_audit])
     write_field_dictionary(sources, missing)
     samples = [f"## {name}\n\n" + (json.dumps(rows[:3], ensure_ascii=False, indent=2) if rows else "Источник не загружен.")
@@ -577,6 +681,8 @@ def main():
     save_json(OUT / "integration_audit.json", {"bank_months": len(bank_months), "crypto_months": len(crypto_months),
               "news_months": len(news_months), "common_months": len(integrated),
               "merge_key": "calendar month", "sec_facts_as_of": "в исходном XML сохраняется дата подачи; не переносить значения в прошлое"})
+    timings["Полный запуск"] = round(time.perf_counter() - run_started, 3)
+    save_json(OUT / "timings.json", timings)
     save_json(OUT / "run_manifest.json", {
         "run_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "sources": {name: {"rows": len(rows), "status": "loaded" if rows else "not_downloaded"}
@@ -591,6 +697,7 @@ def main():
     print(f"Binance: {len(crypto)} свечей; SEC: {len(sec)} фактов; новости: {len(news)}")
     print(f"Общих месяцев: {len(integrated)}; TF-IDF: {tfidf}")
     print(f"Результаты: {OUT}")
+    print("Время этапов, сек.: " + json.dumps(timings, ensure_ascii=False))
 
 
 if __name__ == "__main__":
