@@ -33,7 +33,23 @@ NEWS_DIR = RAW / "news"
 SEC_DIR = RAW / "sec"
 SYMBOLS = ("BTCUSDT", "ETHUSDT", "BNBUSDT")
 SEC_CIK = "0000019617"
-SEC_CONTACT = os.getenv("SEC_CONTACT_INFO") or os.getenv("SEC_USER_AGENT", "")
+def read_sec_contact():
+    values = [os.getenv("SEC_CONTACT_INFO", "")]
+    env_file = ROOT / ".env"
+    if env_file.exists():
+        for line in env_file.read_text(encoding="utf-8").splitlines():
+            if line.strip().startswith("SEC_CONTACT_INFO="):
+                values.append(line.split("=", 1)[1].strip().strip("\"'"))
+                break
+    values.append(os.getenv("SEC_USER_AGENT", ""))
+    for value in values:
+        match = re.search(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", value)
+        if match and "example.com" not in match.group(0).lower():
+            return match.group(0)
+    return ""
+
+
+SEC_CONTACT = read_sec_contact()
 
 for folder in (OUT, BINANCE_DIR, NEWS_DIR, SEC_DIR):
     folder.mkdir(parents=True, exist_ok=True)
@@ -243,29 +259,90 @@ def download_news(refresh=False):
 
 def download_sec(refresh=False):
     if not SEC_CONTACT.strip():
-        print("SEC пропущен: задайте переменную с названием проекта и контактным адресом.")
+        print("SEC: загрузка пропущена. Укажите в SEC_CONTACT_INFO название проекта и действующий контактный e-mail.")
         return
-    headers = {"User-Agent": SEC_CONTACT}
+
+    email_match = re.search(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", SEC_CONTACT)
+    if not email_match:
+        raise ValueError("SEC_CONTACT_INFO должен содержать действующий контактный e-mail.")
+    sec_contact_ascii = (
+        "Analyzing banking and exchange data to detect anomalies and patterns in financial transactions "
+        + email_match.group(0)
+    )
+    headers = {"User-Agent": sec_contact_ascii, "Accept-Encoding": "gzip, deflate"}
     url = f"https://data.sec.gov/submissions/CIK{SEC_CIK}.json"
     submissions = json.loads(get_url(url, headers))
-    recent = submissions.get("filings", {}).get("recent", {})
-    for i, form in enumerate(recent.get("form", [])):
-        filed = recent.get("filingDate", [""])[i]
-        if form not in ("10-K", "10-Q") or not filed.startswith(("2021", "2022")):
+    filing_data = submissions.get("filings", {})
+    filing_sets = [filing_data.get("recent", {})]
+    archives = filing_data.get("files", [])
+    for archive in archives:
+        name = archive.get("name", "")
+        first = archive.get("filingFrom", "")
+        last = archive.get("filingTo", "")
+        overlaps_period = (not first or not last or (last >= "2021-01-01" and first <= "2022-12-31"))
+        if name and overlaps_period:
+            archive_url = "https://data.sec.gov/submissions/" + urllib.parse.quote(name)
+            filing_sets.append(json.loads(get_url(archive_url, headers)))
+
+    selected_by_accession = {}
+    for filing_set in filing_sets:
+        forms = filing_set.get("form", [])
+        filing_dates = filing_set.get("filingDate", [])
+        accessions = filing_set.get("accessionNumber", [])
+        report_dates = filing_set.get("reportDate", [])
+        for i, form in enumerate(forms):
+            filed = filing_dates[i] if i < len(filing_dates) else ""
+            if form in ("10-K", "10-Q") and filed[:4] in ("2021", "2022"):
+                accession = accessions[i] if i < len(accessions) else ""
+                report_date = report_dates[i] if i < len(report_dates) else ""
+                if accession:
+                    selected_by_accession[accession] = (filed, form, accession, report_date)
+    selected = sorted(selected_by_accession.values())
+
+    if not selected:
+        archive_names = [item.get("name", "") for item in archives]
+        raise RuntimeError("SEC не вернул формы 10-K/10-Q за 2021–2022 годы ни в недавнем списке, ни в архивах. "
+                           f"Архивных файлов в ответе: {len(archive_names)}; примеры: {archive_names[:3]}")
+
+    downloaded = 0
+    for filed, form, accession, report_date in selected:
+        path = SEC_DIR / f"{accession}.xml"
+        meta_path = path.with_suffix(".meta.json")
+        if path.exists() and meta_path.exists() and not refresh:
             continue
-        accession = recent["accessionNumber"][i]
-        report_date = recent.get("reportDate", [""])[i]
         acc = accession.replace("-", "")
         base = f"https://www.sec.gov/Archives/edgar/data/{int(SEC_CIK)}/{acc}/"
         index = json.loads(get_url(base + "index.json", headers))
-        xmls = [item["name"] for item in index["directory"]["item"] if item.get("name", "").endswith(".xml") and item.get("type") == "EX-101.INS"]
-        if xmls:
-            path = SEC_DIR / f"{accession}.xml"
-            if not path.exists() or refresh:
-                path.write_bytes(get_url(base + xmls[0], headers))
-                save_json(path.with_suffix(".meta.json"), {"form": form, "filed_date": filed,
-                                                              "report_date": report_date, "accession": accession})
+        items = index.get("directory", {}).get("item", [])
+        names = [item.get("name", "") for item in items if item.get("name")]
+
+        # В index.json архивный атрибут type обычно равен file; тип EX-101.INS
+        # в нём не передаётся. Ищем имя XBRL instance, а не значение этого атрибута.
+        candidates = [name for name in names if name.lower().endswith("_htm.xml")]
+        if not candidates:
+            excluded = ("_pre.xml", "_cal.xml", "_def.xml", "_lab.xml", ".xsd")
+            candidates = [name for name in names if name.lower().endswith(".xml")
+                          and not name.lower().endswith(excluded)]
+        if not candidates:
+            xml_names = [name for name in names if name.lower().endswith(".xml")]
+            raise RuntimeError(f"Для подачи {accession} не найден XBRL instance XML; XML-файлы в архиве: {xml_names[:8]}")
+
+        xml_name = candidates[0]
+        raw_xml = get_url(base + urllib.parse.quote(xml_name), headers)
+        root = ET.fromstring(raw_xml)
+        has_numeric_fact = any(node.attrib.get("contextRef") and (node.text or "").strip()
+                               for node in root.iter())
+        if not has_numeric_fact:
+            raise RuntimeError(f"Файл {xml_name} загружен, но в нём не обнаружены факты XBRL.")
+        temp_path = path.with_suffix(".xml.tmp")
+        temp_path.write_bytes(raw_xml)
+        temp_path.replace(path)
+        save_json(meta_path, {"form": form, "filed_date": filed, "report_date": report_date,
+                              "accession": accession, "source_file": xml_name})
+        downloaded += 1
         time.sleep(0.12)
+
+    print(f"SEC: найдено подач 10-K/10-Q за 2021–2022 годы: {len(selected)}; новых XML загружено: {downloaded}; кэш XML: {len(list(SEC_DIR.glob('*.xml')))} файлов.")
 
 
 def load_binance():
@@ -371,7 +448,7 @@ def load_sec_facts():
                         context[tag] = item.text or ""
                 contexts[node.attrib.get("id")] = context
             elif node.tag.endswith("unit"):
-                units[node.attrib.get("id")] = "".join(part.text or "" for part in node.iter() if part is not node)
+                units[node.attrib.get("id")] = "".join(part.text or "" for part in node.iter() if part is not node).split(":")[-1]
         metadata_path = path.with_suffix(".meta.json")
         metadata = json.loads(metadata_path.read_text(encoding="utf-8")) if metadata_path.exists() else {}
         for node in root.iter():
