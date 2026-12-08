@@ -8,7 +8,7 @@
 
 ## 1. Реляционный набор: банковские операции MoneyData
 
-**Источник и формат.** [Bank Transactions Dataset, Mendeley Data](https://data.mendeley.com/datasets/dnxtg6n4rv/1), DOI [10.17632/dnxtg6n4rv.1](https://doi.org/10.17632/dnxtg6n4rv.1). Набор опубликован как XLSX с табличной структурой; в проекте хранится копия исходного файла `data/raw/laramee26openBankTransactionData.xlsx`. На странице источника заявлено более 6 500 анонимизированных розничных операций за семь лет, начиная с июля 2015 года. Лицензия — CC BY 4.0.
+**Источник и формат.** [Bank Transactions Dataset, Mendeley Data](https://data.mendeley.com/datasets/dnxtg6n4rv/1), DOI [10.17632/dnxtg6n4rv.1](https://doi.org/10.17632/dnxtg6n4rv.1). Набор опубликован как XLSX с табличной структурой; в проекте хранится копия исходного файла `data/raw/laramee26openBankTransactionData.xlsx`. На странице источника заявлено более 6 500 анонимизированных розничных операций за семь лет, начиная с июля 2015 года. Лицензия — [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/); при распространении необходимо указывать автора и источник, давать ссылку на лицензию и отмечать внесённые изменения.
 
 **Объект наблюдения:** одна операция по розничному банковскому счёту. Фактические заголовки имеющегося XLSX: `Transaction Number`, `Transaction Date`, `Transaction Type`, `Transaction Description`, `Debit Amount`, `Credit Amount`, `Balance`, `Category`, `Location City`, `Location Country`.
 
@@ -104,7 +104,7 @@
 
 ## Источники
 
-1. Laramee, R. *Bank Transactions Dataset*. Mendeley Data, V1, 2026. DOI: [10.17632/dnxtg6n4rv.1](https://doi.org/10.17632/dnxtg6n4rv.1). Лицензия CC BY 4.0.
+1. Laramee, R. *Bank Transactions Dataset*. Mendeley Data, V1, 2026. DOI: [10.17632/dnxtg6n4rv.1](https://doi.org/10.17632/dnxtg6n4rv.1). Лицензия [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 2. U.S. Securities and Exchange Commission. [EDGAR filing 0000019617-24-000225](https://www.sec.gov/Archives/edgar/data/19617/000001961724000225/0000019617-24-000225-index.html); [XBRL instance XML](https://www.sec.gov/Archives/edgar/data/19617/000001961724000225/jpm-20231231_htm.xml); [EDGAR APIs and XBRL](https://www.sec.gov/search-filings/edgar-application-programming-interfaces).
 3. Binance. [Spot REST API documentation](https://developers.binance.com/en/docs/products/spot/rest-api), endpoint `/api/v3/klines`.
 4. Drinkall, F. et al. [Financial News Dataset](https://github.com/FelixDrinkall/financial-news-dataset), README and LICENSE, 51,272 articles, CC BY-NC-SA 4.0.

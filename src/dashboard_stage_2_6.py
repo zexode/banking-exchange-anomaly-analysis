@@ -23,8 +23,8 @@ tests = pd.read_csv(DATA / "monthly_hypothesis_tests.csv")
 start_month = str(monthly["month"].min().to_period("M"))
 end_month = str(monthly["month"].max().to_period("M"))
 monthly["month_key"] = monthly["month"].dt.strftime("%Y-%m")
-if len(monthly) != 24 or tests["n_months"].min() != 24:
-    raise ValueError("Период для дашборда должен совпадать с 24 общими месяцами пункта 2.4")
+if len(monthly) != 24 or tests["n_months"].min() != 23:
+    raise ValueError("Для обзора нужно 24 общих месяца, а H2 должна содержать 23 полных месяца")
 
 bank["month_key"] = bank["date"].dt.strftime("%Y-%m")
 bank_window = bank[bank["month_key"].between(start_month, end_month)].copy()
@@ -127,7 +127,7 @@ fig5 = go.Figure(go.Heatmap(
     hovertemplate="Фактор: %{y}<br>Показатель: %{x}<br>ρ Спирмена: %{z:.3f}<br>p Holm: %{customdata:.4f}<extra></extra>",
     colorbar={"title":"ρ Спирмена"}
 ))
-fig5.update_layout(title="5. Проверка гипотезы H2: ранговые связи за 24 месяца", height=430,
+fig5.update_layout(title="5. Проверка гипотезы H2: ранговые связи за 23 полных месяца", height=430,
                    xaxis_title="Банковский показатель", yaxis_title="Внешний фактор")
 
 # 6. Временная шкала раскрытий SEC; финансовые значения не смешиваются на одной шкале.
@@ -161,7 +161,7 @@ json_data = {"months":month_records,"transactions":transactions,"breakdown":brea
 json_text = json.dumps(json_data, ensure_ascii=False, separators=(",",":" )).replace("</", "<\\/")
 
 summary = {
-    "period_start":start_month,"period_end":end_month,"common_months":int(len(monthly)),
+    "period_start":start_month,"period_end":end_month,"common_months":int(len(monthly)),"h2_complete_months":int(tests["n_months"].min()),"h2_period_end":"2022-11",
     "bank_transactions_in_period":int(len(bank_window)),"isolation_forest_flags_in_period":int(bank_window["isolation_forest_flag"].sum()),
     "sec_filings":int(len(sec)),"significant_associations_after_holm":int(tests["significant_after_holm_005"].astype(bool).sum()),
     "h2_supported":bool(tests["significant_after_holm_005"].astype(bool).any()),
@@ -178,9 +178,9 @@ page = f'''<!doctype html>
 </style></head>
 <body><header><h1>Исследование банковских и биржевых данных</h1><p>Интерактивный обзор результатов анализа · общие месяцы {html.escape(start_month)} — {html.escape(end_month)}</p></header>
 <main>
-<div class="cards"><div class="card">Операции за выбранный период<strong id="card-ops">—</strong></div><div class="card">Общие месяцы источников<strong>24</strong></div><div class="card">Флаги Isolation Forest<strong id="card-flags">—</strong></div><div class="card">Значимые связи после Holm<strong>0 из 12</strong></div></div>
+<div class="cards"><div class="card">Операции за выбранный период<strong id="card-ops">—</strong></div><div class="card">Общие месяцы источников<strong>{len(monthly)}</strong></div><div class="card">Флаги Isolation Forest<strong id="card-flags">—</strong></div><div class="card">Значимые связи после Holm<strong>{int(tests["significant_after_holm_005"].astype(bool).sum())} из {len(tests)}</strong></div></div>
 <div class="panel controls"><div><label for="start-month">Начало периода</label><input id="start-month" type="month" value="{html.escape(start_month)}" min="{html.escape(start_month)}" max="{html.escape(end_month)}"></div><div><label for="end-month">Конец периода</label><input id="end-month" type="month" value="{html.escape(end_month)}" min="{html.escape(start_month)}" max="{html.escape(end_month)}"></div><div><label for="metric-select">Показатель банковской активности</label><select id="metric-select"><option value="bank_count">Число операций</option><option value="amount_abs_mean" selected>Средняя абсолютная сумма</option><option value="amount_abs_sum">Сумма абсолютных операций</option></select></div><div><label for="breakdown-select">Категориальный разрез</label><select id="breakdown-select"><option>Категория</option><option>Тип операции</option></select></div></div>
-<div class="verdict"><b>Результат проверки H2:</b> на доступных 24 общих месяцах после поправки Holm значимых связей не обнаружено. Текущие графики помогают увидеть структуру и направления связей, но не дают оснований утверждать причинность. Срабатывания Isolation Forest — кандидаты на проверку, а не подтверждённое мошенничество.</div>
+<div class="verdict"><b>Результат проверки H2:</b> на 23 полных месяцах (январь 2021 — ноябрь 2022) после поправки Holm значимых связей не обнаружено. Декабрь неполный и исключён из теста. Текущие графики помогают увидеть структуру и направления связей, но не дают оснований утверждать причинность. Срабатывания Isolation Forest — кандидаты на проверку, а не подтверждённое мошенничество.</div>
 <div class="grid"><section class="panel"><h2>Банковская активность</h2><p class="note">Столбцы показывают число операций, линия — среднюю абсолютную сумму. Переключение диапазона применяется к временным графикам.</p>{html_figures[0]}</section>
 <section class="panel"><h2>Категория или тип операции</h2><p class="note">Сравниваются все операции и флаги модели в одном периоде. Доля флагов зависит от настроенного порога модели.</p>{html_figures[1]}</section>
 <section class="panel"><h2>Валютный рынок и банковская активность</h2><p class="note">Одна точка — месяц и валютная пара Binance; легендой можно скрывать пары. Выбор банковского показателя обновляет обе диаграммы связей.</p>{html_figures[2]}</section>
