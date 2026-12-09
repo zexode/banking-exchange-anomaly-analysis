@@ -1,5 +1,4 @@
 pandas>=2.0
-truststore>=0.10
 numpy>=1.24
 scipy>=1.10
 scikit-learn>=1.4

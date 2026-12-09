@@ -374,6 +374,13 @@ def is_current(path, sources):
     return bool(path.exists() and sources and path.stat().st_mtime_ns >= max(source.stat().st_mtime_ns for source in sources))
 
 
+def sentiment_label(scores):
+    """Возвращает преобладающую исходную оценку; при равенстве ставит неопределённую метку."""
+    maximum = max(scores.values())
+    winners = [name for name, value in scores.items() if value == maximum]
+    return winners[0] if len(winners) == 1 else "uncertain"
+
+
 def load_news(rebuild=False):
     cache = OUT / "news_annotated.csv.gz"
     archives = list(NEWS_DIR.glob("*.json.xz"))
@@ -385,6 +392,8 @@ def load_news(rebuild=False):
         for row in rows:
             for field in numeric:
                 row[field] = float(row[field]) if row[field] else ""
+            scores = {name: float(row.get("sentiment_" + name) or 0) for name in ("negative", "neutral", "positive")}
+            row["sentiment_label"] = sentiment_label(scores)
         return rows
     rows = []
     for path in NEWS_DIR.glob("*.json.xz"):
@@ -402,7 +411,7 @@ def load_news(rebuild=False):
                              "mentioned_companies": ";".join(map(str, article.get("mentioned_companies", []))),
                              "industries": ";".join(map(str, article.get("industries", []))),
                              "sentiment_negative": scores["negative"], "sentiment_neutral": scores["neutral"],
-                             "sentiment_positive": scores["positive"], "sentiment_label": max(scores, key=scores.get),
+                             "sentiment_positive": scores["positive"], "sentiment_label": sentiment_label(scores),
                              "topic_annotation": topic, "word_count": len(text.split()),
                              "character_count": len(text), "text": text.strip()})
     return rows
